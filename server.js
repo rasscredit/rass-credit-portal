@@ -159,6 +159,46 @@ function makeAccessCode() {
   return out;
 }
 
+// ---------- One time correction, Jaron Moore updated reports ----------
+// Jaron uploaded his fresh Dec 29, 2026 reports into Round 2 while Round 1
+// was still only ready, not complete. Move those three reports into Round 1,
+// remove the older Round 1 report set and the duplicate Round 2 ID and bill
+// copies, and reset Round 2. This only runs while the exact file names from
+// that mix up are still in those rounds, so it is safe to leave in place.
+(function fixJaronUpdatedReports() {
+  try {
+    const client = db.prepare('SELECT * FROM clients WHERE email = ?').get('jaron370@gmail.com');
+    if (!client) return;
+    const round1 = db.prepare('SELECT * FROM submissions WHERE client_id = ? AND round = 1').get(client.id);
+    const round2 = db.prepare('SELECT * FROM submissions WHERE client_id = ? AND round = 2').get(client.id);
+    if (!round1 || !round2) return;
+    const newNames = ['Experian trans 2.0.pdf', 'Experian Fx 2.0.pdf', 'Experian 2.0.pdf'];
+    const oldNames = ['Experian EF.pdf', 'Experian EX.pdf', 'Experian 3.pdf'];
+    const newDocs = db.prepare(
+      'SELECT * FROM documents WHERE client_id = ? AND submission_id = ? AND doc_type = ? AND original_name IN (?, ?, ?)'
+    ).all(client.id, round2.id, 'credit_report', ...newNames);
+    const oldDocs = db.prepare(
+      'SELECT * FROM documents WHERE client_id = ? AND submission_id = ? AND doc_type = ? AND original_name IN (?, ?, ?)'
+    ).all(client.id, round1.id, 'credit_report', ...oldNames);
+    if (newDocs.length !== 3 || oldDocs.length !== 3) return;
+    const removeDoc = (doc) => {
+      fs.rmSync(path.join(UPLOAD_DIR, String(client.id), doc.stored_name), { force: true });
+      db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
+    };
+    oldDocs.forEach(removeDoc);
+    db.prepare('UPDATE documents SET submission_id = ? WHERE client_id = ? AND submission_id = ? AND doc_type = ? AND original_name IN (?, ?, ?)')
+      .run(round1.id, client.id, round2.id, 'credit_report', ...newNames);
+    db.prepare('SELECT * FROM documents WHERE client_id = ? AND submission_id = ?').all(client.id, round2.id).forEach(removeDoc);
+    db.prepare("UPDATE submissions SET status = 'collecting', ready_at = NULL, completed_at = NULL WHERE id = ?").run(round2.id);
+    if (round1.status !== 'done') {
+      db.prepare("UPDATE submissions SET status = 'ready', ready_at = COALESCE(ready_at, ?) WHERE id = ?").run(nowIso(), round1.id);
+    }
+    console.log('[fix] Jaron Moore updated reports moved from Round 2 to Round 1, old Round 1 reports removed, Round 2 reset.');
+  } catch (err) {
+    console.error('[fix] Jaron Moore report correction failed:', err.message || err);
+  }
+})();
+
 // ---------- Tiers (no prices, ever) ----------
 const TIERS = {
   tier_1: { name: 'Tier 1, Basic Credit Education and Improvement', includes: [
@@ -630,17 +670,24 @@ function getSubmissions(clientId) {
 function getDocuments(submissionId) {
   return db.prepare('SELECT * FROM documents WHERE submission_id = ? ORDER BY uploaded_at').all(submissionId);
 }
+function isRoundUnlocked(sub) {
+  if (!sub || sub.round === 1) return true;
+  const prev = db.prepare('SELECT * FROM submissions WHERE client_id = ? AND round = ?').get(sub.client_id, sub.round - 1);
+  return Boolean(prev && prev.status === 'done');
+}
 
 app.get('/portal', requireClient, (req, res) => {
   const client = getClient(req.clientId);
   const subs = getSubmissions(client.id);
   const roundsHtml = subs.map((s) => {
+    const prev = subs.find(x => x.round === s.round - 1);
+    const unlocked = s.round === 1 || (prev && prev.status === 'done');
     const docs = getDocuments(s.id);
     const docRows = docs.length
       ? docs.map(d => `<div class="docrow"><span>${esc(DOC_TYPES[d.doc_type] || 'File')}: <a href="/portal/doc/${d.id}">${esc(d.original_name)}</a> <span class="kv">(${Math.max(1, Math.round(d.size / 1024))} KB, ${esc(ctDate(d.uploaded_at))})</span></span>
-        ${s.status === 'collecting' ? `<form method="post" action="/portal/delete-doc" onsubmit="return confirm('Remove this file?')"><input type="hidden" name="doc_id" value="${d.id}"><button class="btn small danger" type="submit">Remove</button></form>` : ''}</div>`).join('')
+        ${s.status === 'collecting' && unlocked ? `<form method="post" action="/portal/delete-doc" onsubmit="return confirm('Remove this file?')"><input type="hidden" name="doc_id" value="${d.id}"><button class="btn small danger" type="submit">Remove</button></form>` : ''}</div>`).join('')
       : '<p class="hint">No files yet in this round.</p>';
-    const uploadForm = s.status === 'collecting' ? `
+    const uploadForm = s.status === 'collecting' && unlocked ? `
       <form method="post" action="/portal/upload" enctype="multipart/form-data">
         <input type="hidden" name="submission_id" value="${s.id}">
         <label>What is this file?</label>
@@ -660,15 +707,17 @@ app.get('/portal', requireClient, (req, res) => {
       </form>` : '';
     const statusNote = s.status === 'done'
       ? `<p><span class="badge done">Complete</span> Finished on ${esc(ctDate(s.completed_at))}.</p>`
-      : s.status === 'ready' || s.status === 'in_review'
-        ? `<p><span class="badge ready">${esc(ROUND_STATUS_LABEL[s.status])}</span> You marked this round ready on ${esc(ctDateTime(s.ready_at))}. It is with us now.</p>`
-        : `<p><span class="badge">Collecting your files</span></p>`;
+      : !unlocked
+        ? `<p><span class="badge">Locked</span> This round opens only after the owner marks Round ${s.round - 1} complete.</p>`
+        : s.status === 'ready' || s.status === 'in_review'
+          ? `<p><span class="badge ready">${esc(ROUND_STATUS_LABEL[s.status])}</span> You marked this round ready on ${esc(ctDateTime(s.ready_at))}. It is with us now.</p>`
+          : `<p><span class="badge">Collecting your files</span></p>`;
     return `<div class="round"><h3>Round ${s.round}</h3>${statusNote}${docRows}${uploadForm}</div>`;
   }).join('');
   res.send(layout('My File', `${flash(req.query)}
   <div class="card"><h2>My File, ${esc(client.full_name)}</h2>
   <p class="kv">File number ${client.id} &nbsp;|&nbsp; ${esc(TIERS[client.tier] ? TIERS[client.tier].name : '')} &nbsp;|&nbsp; ${esc(client.email)}</p>
-  <p>Upload your files round by round. Round 1 needs your three credit reports, your photo ID, and a bill with your address on it. When your side of a round is done, tap I am Ready. You get a receipt email listing everything you sent, and we get an alert to go to work.</p>
+  <p>Upload your files round by round. Round 1 needs your three credit reports, your photo ID, and a bill with your address on it. When your side of a round is done, tap I am Ready. You get a receipt email listing everything you sent, and we get an alert to go to work. Rounds open in order: the next round stays locked until the owner marks the round before it complete.</p>
   <p class="hint">Need your reports? <a href="/reports">Get your credit reports, step by step</a>. Want to cut junk offers and freeze your credit? <a href="/optout">Opt out page</a>.</p>
   </div>
   ${roundsHtml}
@@ -679,8 +728,16 @@ app.post('/portal/upload', requireClient, (req, res) => {
   upload.single('file')(req, res, (err) => {
     if (err) return res.redirect('/portal?err=' + encodeURIComponent(err.message || 'That upload did not work.'));
     const sub = db.prepare('SELECT * FROM submissions WHERE id = ? AND client_id = ?').get(req.body.submission_id, req.clientId);
-    if (!sub || sub.status !== 'collecting' || !req.file) {
+    if (!sub || !req.file) {
       if (req.file) fs.rmSync(req.file.path, { force: true });
+      return res.redirect('/portal?err=' + encodeURIComponent('That round is not open for uploads right now.'));
+    }
+    if (!isRoundUnlocked(sub)) {
+      fs.rmSync(req.file.path, { force: true });
+      return res.redirect('/portal?err=' + encodeURIComponent(`Round ${sub.round} is locked. It opens only after the owner marks Round ${sub.round - 1} complete.`));
+    }
+    if (sub.status !== 'collecting') {
+      fs.rmSync(req.file.path, { force: true });
       return res.redirect('/portal?err=' + encodeURIComponent('That round is not open for uploads right now.'));
     }
     const docType = DOC_TYPES[req.body.doc_type] ? req.body.doc_type : 'other';
@@ -694,7 +751,7 @@ app.post('/portal/delete-doc', requireClient, (req, res) => {
   const doc = db.prepare('SELECT * FROM documents WHERE id = ? AND client_id = ?').get(req.body.doc_id, req.clientId);
   if (doc) {
     const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(doc.submission_id);
-    if (sub && sub.status === 'collecting') {
+    if (sub && sub.status === 'collecting' && isRoundUnlocked(sub)) {
       fs.rmSync(path.join(UPLOAD_DIR, String(req.clientId), doc.stored_name), { force: true });
       db.prepare('DELETE FROM documents WHERE id = ?').run(doc.id);
       return res.redirect('/portal?ok=' + encodeURIComponent('File removed.'));
@@ -716,6 +773,9 @@ app.post('/portal/ready', requireClient, async (req, res) => {
   const sub = db.prepare('SELECT * FROM submissions WHERE id = ? AND client_id = ?').get(req.body.submission_id, req.clientId);
   if (!sub || sub.status !== 'collecting') {
     return res.redirect('/portal?err=' + encodeURIComponent('That round is already sent in.'));
+  }
+  if (!isRoundUnlocked(sub)) {
+    return res.redirect('/portal?err=' + encodeURIComponent(`Round ${sub.round} is locked. It opens only after the owner marks Round ${sub.round - 1} complete.`));
   }
   const readyAt = nowIso();
   db.prepare("UPDATE submissions SET status = 'ready', ready_at = ? WHERE id = ?").run(readyAt, sub.id);
@@ -880,13 +940,15 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
   const subs = getSubmissions(client.id);
   const roundsHtml = subs.map(s => {
     const docs = getDocuments(s.id);
+    const unlocked = isRoundUnlocked(s);
     const docRows = docs.length
       ? docs.map(d => `<div class="docrow"><span>${esc(DOC_TYPES[d.doc_type] || 'File')}: <a href="/owner/doc/${d.id}">${esc(d.original_name)}</a> <span class="kv">(${esc(ctDateTime(d.uploaded_at))})</span></span></div>`).join('')
       : '<p class="hint">No files in this round.</p>';
-    const actions = s.status !== 'done' ? `
+    const completeForm = unlocked ? `
       <form method="post" action="/owner/complete" onsubmit="return confirm('Mark Round ${s.round} complete and email the client?')" style="display:inline">
         <input type="hidden" name="submission_id" value="${s.id}">
-        <button class="btn small" type="submit">Complete Round ${s.round}</button></form>
+        <button class="btn small" type="submit">Complete Round ${s.round}</button></form>` : `<span class="badge">Locked</span> <span class="kv">Opens after Round ${s.round - 1} is complete.</span> `;
+    const actions = s.status !== 'done' ? `${completeForm}
       <form method="post" action="/owner/round-status" style="display:inline">
         <input type="hidden" name="submission_id" value="${s.id}">
         <select name="status" style="width:auto;display:inline-block">${['collecting', 'ready', 'in_review'].map(x => `<option ${x === s.status ? 'selected' : ''}>${x}</option>`).join('')}</select>
@@ -894,7 +956,7 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
       : `<p><span class="badge done">Complete</span> ${esc(ctDate(s.completed_at))}</p>`;
     return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<p>${actions}</p></div>`;
   }).join('');
-  res.send(layout(`Client ${client.full_name}`, `
+  res.send(layout(`Client ${client.full_name}`, `${flash(req.query)}
   <div class="card"><h2>${esc(client.full_name)}, File #${client.id}</h2>
   <p class="kv">Email ${esc(client.email)} &nbsp;|&nbsp; Phone ${esc(client.phone)} &nbsp;|&nbsp; DOB ${esc(client.dob)} &nbsp;|&nbsp; Last 4 ${esc(client.ssn_last4)}<br>
   Address ${esc(client.address)}<br>
@@ -914,6 +976,9 @@ app.get('/owner/doc/:id', requireOwner, (req, res) => {
 app.post('/owner/complete', requireOwner, async (req, res) => {
   const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(req.body.submission_id);
   if (!sub) return res.redirect('/owner');
+  if (!isRoundUnlocked(sub)) {
+    return res.redirect(`/owner/client/${sub.client_id}?err=` + encodeURIComponent(`Round ${sub.round} cannot be completed before Round ${sub.round - 1} is complete.`));
+  }
   const client = getClient(sub.client_id);
   const completedAt = nowIso();
   db.prepare("UPDATE submissions SET status = 'done', completed_at = ? WHERE id = ?").run(completedAt, sub.id);
