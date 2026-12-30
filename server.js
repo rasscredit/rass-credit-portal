@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS referral_payments (
   status TEXT NOT NULL DEFAULT 'owed',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS client_signatures (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  client_id INTEGER NOT NULL UNIQUE REFERENCES clients(id),
+  original_name TEXT NOT NULL,
+  stored_name TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  consent_text TEXT NOT NULL DEFAULT '',
+  consented_at TEXT NOT NULL,
+  uploaded_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   role TEXT NOT NULL,
@@ -259,6 +269,8 @@ async function sendNotice(kind, toEmail, subject, body) {
     return { id, status: 'failed' };
   }
 }
+const SIGNATURE_CONSENT_TEXT = 'I consent to Rass Credit Mission placing my signature picture on my credit repair letters and documents prepared for me, including dispute letters to the credit bureaus and letters to collectors and creditors, so they can be mailed with my signature on them. I understand my signature picture will be used only for my credit repair work, stored privately, and seen only by me and the Rass Credit Mission team. I can replace it or remove it at any time.';
+function getSignature(clientId) { return db.prepare('SELECT * FROM client_signatures WHERE client_id = ?').get(clientId); }
 function notifyOwner(kind, message, clientId) {
   db.prepare('INSERT INTO notifications (kind, message, client_id, created_at) VALUES (?, ?, ?, ?)')
     .run(kind, message, clientId || null, nowIso());
@@ -679,6 +691,25 @@ function isRoundUnlocked(sub) {
 app.get('/portal', requireClient, (req, res) => {
   const client = getClient(req.clientId);
   const subs = getSubmissions(client.id);
+  const sig = getSignature(client.id);
+  const sigForm = `
+      <form method="post" action="/portal/signature" enctype="multipart/form-data">
+        <label>Pick the picture of your signature (JPG or PNG, up to 25 MB)</label>
+        <input type="file" name="file" accept=".jpg,.jpeg,.png" required>
+        <label style="display:block;margin-top:12px"><input type="checkbox" name="consent" value="yes" required style="width:auto;margin-right:8px">${esc(SIGNATURE_CONSENT_TEXT)}</label>
+        <p style="margin-top:12px"><button class="btn small navy" type="submit">${sig ? 'Replace My Signature' : 'Save My Signature'}</button></p>
+      </form>`;
+  const signatureHtml = `
+  <div class="card"><h2>Your Signature, For Your Letters</h2>
+  <p>We prepare your dispute letters for you. If you give us a picture of your signature, we can place it on your letters so they go out signed by you, with no printing, signing, and mailing papers back and forth.</p>
+  <p><strong>How to make it:</strong> sign your name on a plain white sheet of paper, take a clear photo of it straight on, and upload that photo here.</p>
+  <p><strong>What it is used for:</strong> only your credit repair letters and documents we prepare for you, like dispute letters to the credit bureaus and letters to collectors and creditors. It is stored privately. Only you and the owner can see it. You can replace it or remove it at any time.</p>
+  ${sig ? `<p><span class="badge done">Signature on file</span> Uploaded ${esc(ctDate(sig.uploaded_at))}. Consent recorded ${esc(ctDateTime(sig.consented_at))}.</p>
+  <p><img src="/portal/signature" alt="Your signature on file" style="max-width:320px;max-height:110px;background:#fff;border:1px solid #ccc;padding:6px"></p>
+  ${sigForm}
+  <form method="post" action="/portal/signature/remove" onsubmit="return confirm('Remove your signature from your file? Your letters would then need your hand signature again.')"><p><button class="btn small danger" type="submit">Remove My Signature</button></p></form>`
+    : `<p><span class="badge">No signature on file yet</span></p>${sigForm}`}
+  </div>`;
   const roundsHtml = subs.map((s) => {
     const prev = subs.find(x => x.round === s.round - 1);
     const unlocked = s.round === 1 || (prev && prev.status === 'done');
@@ -720,6 +751,7 @@ app.get('/portal', requireClient, (req, res) => {
   <p>Upload your files round by round. Round 1 needs your three credit reports, your photo ID, and a bill with your address on it. When your side of a round is done, tap I am Ready. You get a receipt email listing everything you sent, and we get an alert to go to work. Rounds open in order: the next round stays locked until the owner marks the round before it complete.</p>
   <p class="hint">Need your reports? <a href="/reports">Get your credit reports, step by step</a>. Want to cut junk offers and freeze your credit? <a href="/optout">Opt out page</a>.</p>
   </div>
+  ${signatureHtml}
   ${roundsHtml}
   <div class="card"><form method="post" action="/logout"><button class="btn ghost" type="submit">Sign Out</button></form></div>`));
 });
@@ -745,6 +777,51 @@ app.post('/portal/upload', requireClient, (req, res) => {
       .run(req.clientId, sub.id, docType, req.file.originalname, path.basename(req.file.path), req.file.size, nowIso());
     res.redirect('/portal?ok=' + encodeURIComponent(`Uploaded ${req.file.originalname} to Round ${sub.round}.`));
   });
+});
+
+app.post('/portal/signature', requireClient, (req, res) => {
+  upload.single('file')(req, res, (err) => {
+    if (err) return res.redirect('/portal?err=' + encodeURIComponent(err.message || 'That upload did not work.'));
+    if (!req.file) return res.redirect('/portal?err=' + encodeURIComponent('Pick a picture of your signature first.'));
+    const ext = path.extname(req.file.originalname).toLowerCase();
+    if (!['.jpg', '.jpeg', '.png'].includes(ext)) {
+      fs.rmSync(req.file.path, { force: true });
+      return res.redirect('/portal?err=' + encodeURIComponent('Your signature needs to be a JPG or PNG picture.'));
+    }
+    if (req.body.consent !== 'yes') {
+      fs.rmSync(req.file.path, { force: true });
+      return res.redirect('/portal?err=' + encodeURIComponent('Please check the consent box so we can use your signature on your letters.'));
+    }
+    const existing = getSignature(req.clientId);
+    if (existing) fs.rmSync(path.join(UPLOAD_DIR, String(req.clientId), existing.stored_name), { force: true });
+    const ts = nowIso();
+    db.prepare(`INSERT INTO client_signatures (client_id, original_name, stored_name, size, consent_text, consented_at, uploaded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(client_id) DO UPDATE SET original_name = excluded.original_name, stored_name = excluded.stored_name, size = excluded.size, consent_text = excluded.consent_text, consented_at = excluded.consented_at, uploaded_at = excluded.uploaded_at`)
+      .run(req.clientId, req.file.originalname, path.basename(req.file.path), req.file.size, SIGNATURE_CONSENT_TEXT, ts, ts);
+    const me = getClient(req.clientId);
+    notifyOwner('signature', `${me.full_name} ${existing ? 'replaced' : 'uploaded'} a signature picture and consented to its use on their repair letters.`, req.clientId);
+    res.redirect('/portal?ok=' + encodeURIComponent('Your signature is saved. We will use it only on your repair letters, as you consented.'));
+  });
+});
+
+app.get('/portal/signature', requireClient, (req, res) => {
+  const sig = getSignature(req.clientId);
+  if (!sig) return res.status(404).send('No signature on file');
+  const file = path.join(UPLOAD_DIR, String(req.clientId), sig.stored_name);
+  if (!fs.existsSync(file)) return res.status(404).send('File missing');
+  res.sendFile(file);
+});
+
+app.post('/portal/signature/remove', requireClient, (req, res) => {
+  const sig = getSignature(req.clientId);
+  if (sig) {
+    fs.rmSync(path.join(UPLOAD_DIR, String(req.clientId), sig.stored_name), { force: true });
+    db.prepare('DELETE FROM client_signatures WHERE client_id = ?').run(req.clientId);
+    const me = getClient(req.clientId);
+    notifyOwner('signature', `${me.full_name} removed the signature picture from their file.`, req.clientId);
+  }
+  res.redirect('/portal?ok=' + encodeURIComponent('Your signature was removed from your file.'));
 });
 
 app.post('/portal/delete-doc', requireClient, (req, res) => {
@@ -956,13 +1033,38 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
       : `<p><span class="badge done">Complete</span> ${esc(ctDate(s.completed_at))}</p>`;
     return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<p>${actions}</p></div>`;
   }).join('');
+  const sig = getSignature(client.id);
+  const signatureHtml = `
+  <div class="card"><h2>Client Signature</h2>
+  ${sig ? `<p><span class="badge done">Signature on file</span> Uploaded ${esc(ctDateTime(sig.uploaded_at))}. <a href="/owner/signature/${client.id}">View or download the signature picture</a></p>
+  <p><img src="/owner/signature/${client.id}/img" alt="Client signature" style="max-width:320px;max-height:110px;background:#fff;border:1px solid #ccc;padding:6px"></p>
+  <p class="kv">Consent recorded ${esc(ctDateTime(sig.consented_at))}. Consent text on file: ${esc(sig.consent_text)}</p>`
+    : '<p><span class="badge">No signature on file</span> The client has not uploaded a signature picture yet. Their letters need a hand signature until they do.</p>'}
+  </div>`;
   res.send(layout(`Client ${client.full_name}`, `${flash(req.query)}
   <div class="card"><h2>${esc(client.full_name)}, File #${client.id}</h2>
   <p class="kv">Email ${esc(client.email)} &nbsp;|&nbsp; Phone ${esc(client.phone)} &nbsp;|&nbsp; DOB ${esc(client.dob)} &nbsp;|&nbsp; Last 4 ${esc(client.ssn_last4)}<br>
   Address ${esc(client.address)}<br>
   Program ${esc(TIERS[client.tier] ? TIERS[client.tier].name : client.tier)} &nbsp;|&nbsp; Referred by ${esc(client.referred_by || 'nobody')} &nbsp;|&nbsp; Access code ${esc(client.access_code)} &nbsp;|&nbsp; Joined ${esc(ctDateTime(client.created_at))}</p>
   <p><a href="/owner">Back to all clients</a></p></div>
+  ${signatureHtml}
   ${roundsHtml}`, { owner: true }));
+});
+
+app.get('/owner/signature/:clientId', requireOwner, (req, res) => {
+  const sig = getSignature(req.params.clientId);
+  if (!sig) return res.status(404).send('No signature on file');
+  const file = path.join(UPLOAD_DIR, String(sig.client_id), sig.stored_name);
+  if (!fs.existsSync(file)) return res.status(404).send('File missing');
+  res.download(file, sig.original_name);
+});
+
+app.get('/owner/signature/:clientId/img', requireOwner, (req, res) => {
+  const sig = getSignature(req.params.clientId);
+  if (!sig) return res.status(404).send('No signature on file');
+  const file = path.join(UPLOAD_DIR, String(sig.client_id), sig.stored_name);
+  if (!fs.existsSync(file)) return res.status(404).send('File missing');
+  res.sendFile(file);
 });
 
 app.get('/owner/doc/:id', requireOwner, (req, res) => {
