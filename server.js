@@ -1047,7 +1047,7 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
       ? docs.map(d => `<div class="docrow"><span>${esc(DOC_TYPES[d.doc_type] || 'File')}: <a href="/owner/doc/${d.id}">${esc(d.original_name)}</a> <span class="kv">(${esc(ctDateTime(d.uploaded_at))})</span></span></div>`).join('')
       : '<p class="hint">No files in this round.</p>';
     const completeForm = unlocked ? `
-      <form method="post" action="/owner/complete" onsubmit="return confirm('Mark Round ${s.round} complete and email the client?')" style="display:inline">
+      <form method="post" action="/owner/complete" style="display:inline">
         <input type="hidden" name="submission_id" value="${s.id}">
         <button class="btn small" type="submit">Complete Round ${s.round}</button></form>` : `<span class="badge">Locked</span> <span class="kv">Opens after Round ${s.round - 1} is complete.</span> `;
     const actions = s.status !== 'done' ? `${completeForm}
@@ -1068,7 +1068,7 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
       <textarea name="main_issues" rows="4" style="width:100%">${esc(proof ? proof.main_issues : '')}</textarea>
       <p><button class="btn small navy" type="submit">Save Round ${s.round} Proof</button>${proof ? ` <span class="kv">Last saved ${esc(ctDateTime(proof.updated_at))}</span>` : ''}</p>
     </form>`;
-    return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<p>${actions}</p>${proofForm}</div>`;
+    return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<div>${actions}</div>${proofForm}</div>`;
   }).join('');
   const sig = getSignature(client.id);
   const signatureHtml = `
