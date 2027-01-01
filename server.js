@@ -116,6 +116,14 @@ CREATE TABLE IF NOT EXISTS client_signatures (
   consented_at TEXT NOT NULL,
   uploaded_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS round_proofs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  submission_id INTEGER NOT NULL UNIQUE REFERENCES submissions(id),
+  work_items TEXT NOT NULL DEFAULT '',
+  tracking TEXT NOT NULL DEFAULT '',
+  main_issues TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   role TEXT NOT NULL,
@@ -271,6 +279,22 @@ async function sendNotice(kind, toEmail, subject, body) {
 }
 const SIGNATURE_CONSENT_TEXT = 'I consent to Rass Credit Mission placing my signature picture on my credit repair letters and documents prepared for me, including dispute letters to the credit bureaus and letters to collectors and creditors, so they can be mailed with my signature on them. I understand my signature picture will be used only for my credit repair work, stored privately, and seen only by me and the Rass Credit Mission team. I can replace it or remove it at any time.';
 function getSignature(clientId) { return db.prepare('SELECT * FROM client_signatures WHERE client_id = ?').get(clientId); }
+function getProof(submissionId) { return db.prepare('SELECT * FROM round_proofs WHERE submission_id = ?').get(submissionId); }
+function proofLines(text) { return String(text || '').split('\n').map(x => x.trim()).filter(Boolean); }
+function proofHtml(proof, round) {
+  if (!proof) return '';
+  const work = proofLines(proof.work_items);
+  const tracking = proofLines(proof.tracking);
+  const issues = proofLines(proof.main_issues);
+  if (!work.length && !tracking.length && !issues.length) return '';
+  const workHtml = work.length ? `<p><strong>Work completed in this round:</strong></p><ul>${work.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  const trackHtml = tracking.length ? `<p><strong>Your mail tracking numbers:</strong></p><ul>${tracking.map(x => {
+    const m = x.match(/\b(\d{16,})\b/);
+    return m ? `<li>${esc(x.replace(m[1], '').replace(/[:\s]+$/, ''))}: <a href="https://tools.usps.com/go/TrackConfirmAction?tLabels=${m[1]}" target="_blank" rel="noopener">${esc(m[1])}</a></li>` : `<li>${esc(x)}</li>`;
+  }).join('')}</ul>` : '';
+  const issuesHtml = issues.length ? `<p><strong>The main issues holding your credit back in this round:</strong></p><ul>${issues.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
+  return `<div class="proof"><h4>Proof of work, Round ${round}</h4>${workHtml}${trackHtml}${issuesHtml}<p class="hint">Questions about any of this? Book a free call on the Book a Call page.</p></div>`;
+}
 function notifyOwner(kind, message, clientId) {
   db.prepare('INSERT INTO notifications (kind, message, client_id, created_at) VALUES (?, ?, ?, ?)')
     .run(kind, message, clientId || null, nowIso());
@@ -743,7 +767,8 @@ app.get('/portal', requireClient, (req, res) => {
         : s.status === 'ready' || s.status === 'in_review'
           ? `<p><span class="badge ready">${esc(ROUND_STATUS_LABEL[s.status])}</span> You marked this round ready on ${esc(ctDateTime(s.ready_at))}. It is with us now.</p>`
           : `<p><span class="badge">Collecting your files</span></p>`;
-    return `<div class="round"><h3>Round ${s.round}</h3>${statusNote}${docRows}${uploadForm}</div>`;
+    const proofBlock = s.status === 'done' ? proofHtml(getProof(s.id), s.round) : '';
+    return `<div class="round"><h3>Round ${s.round}</h3>${statusNote}${docRows}${uploadForm}${proofBlock}</div>`;
   }).join('');
   res.send(layout('My File', `${flash(req.query)}
   <div class="card"><h2>My File, ${esc(client.full_name)}</h2>
@@ -1031,7 +1056,19 @@ app.get('/owner/client/:id', requireOwner, (req, res) => {
         <select name="status" style="width:auto;display:inline-block">${['collecting', 'ready', 'in_review'].map(x => `<option ${x === s.status ? 'selected' : ''}>${x}</option>`).join('')}</select>
         <button class="btn small ghost" type="submit">Set Status</button></form>`
       : `<p><span class="badge done">Complete</span> ${esc(ctDate(s.completed_at))}</p>`;
-    return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<p>${actions}</p></div>`;
+    const proof = getProof(s.id);
+    const proofForm = `<form method="post" action="/owner/proof" style="margin-top:12px">
+      <input type="hidden" name="submission_id" value="${s.id}">
+      <p><strong>Proof of work, Round ${s.round}</strong> <span class="kv">The client sees this on their file only after this round is marked complete.</span></p>
+      <label>Work completed, one item per line, plain words, no tactics</label>
+      <textarea name="work_items" rows="5" style="width:100%">${esc(proof ? proof.work_items : '')}</textarea>
+      <label>Tracking numbers, one per line, like Experian: 9214890142980421863032</label>
+      <textarea name="tracking" rows="4" style="width:100%">${esc(proof ? proof.tracking : '')}</textarea>
+      <label>Main issues holding the client back, one per line</label>
+      <textarea name="main_issues" rows="4" style="width:100%">${esc(proof ? proof.main_issues : '')}</textarea>
+      <p><button class="btn small navy" type="submit">Save Round ${s.round} Proof</button>${proof ? ` <span class="kv">Last saved ${esc(ctDateTime(proof.updated_at))}</span>` : ''}</p>
+    </form>`;
+    return `<div class="round"><h3>Round ${s.round}, ${esc(ROUND_STATUS_LABEL[s.status])}</h3>${docRows}<p>${actions}</p>${proofForm}</div>`;
   }).join('');
   const sig = getSignature(client.id);
   const signatureHtml = `
@@ -1073,6 +1110,16 @@ app.get('/owner/doc/:id', requireOwner, (req, res) => {
   const file = path.join(UPLOAD_DIR, String(doc.client_id), doc.stored_name);
   if (!fs.existsSync(file)) return res.status(404).send('File missing');
   res.download(file, doc.original_name);
+});
+
+app.post('/owner/proof', requireOwner, (req, res) => {
+  const sub = db.prepare('SELECT * FROM submissions WHERE id = ?').get(req.body.submission_id);
+  if (!sub) return res.redirect('/owner?err=' + encodeURIComponent('That round was not found.'));
+  db.prepare(`INSERT INTO round_proofs (submission_id, work_items, tracking, main_issues, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(submission_id) DO UPDATE SET work_items = excluded.work_items, tracking = excluded.tracking, main_issues = excluded.main_issues, updated_at = excluded.updated_at`)
+    .run(sub.id, String(req.body.work_items || '').trim(), String(req.body.tracking || '').trim(), String(req.body.main_issues || '').trim(), nowIso());
+  res.redirect(`/owner/client/${sub.client_id}?ok=` + encodeURIComponent(`Round ${sub.round} proof saved. The client sees it once the round is marked complete.`));
 });
 
 app.post('/owner/complete', requireOwner, async (req, res) => {
